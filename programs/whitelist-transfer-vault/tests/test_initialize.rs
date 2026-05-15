@@ -6,7 +6,7 @@ use anchor_spl::{
     associated_token::get_associated_token_address_with_program_id,
     token_interface::spl_token_2022::{
         extension::{
-            metadata_pointer::MetadataPointer, transfer_hook::TransferHook,
+            permanent_delegate::PermanentDelegate, transfer_hook::TransferHook,
             BaseStateWithExtensions, StateWithExtensions,
         },
         state::{Account as SplTokenAccount, Mint as SplMint},
@@ -318,6 +318,7 @@ fn initialize_creates_vault_mint_and_extensions() {
     let mint_account = svm.get_account(&mint).unwrap();
     let mint_state = StateWithExtensions::<SplMint>::unpack(&mint_account.data).unwrap();
     assert!(mint_state.get_extension::<TransferHook>().is_ok());
+    assert!(mint_state.get_extension::<PermanentDelegate>().is_ok());
 }
 
 #[test]

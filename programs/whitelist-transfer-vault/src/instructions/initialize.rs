@@ -32,7 +32,8 @@ pub struct Initialize<'info> {
         mint::authority = vault_pda,
         mint::token_program = token_program,
         extensions::transfer_hook::authority = vault_pda,
-        extensions::transfer_hook::program_id = TRANSFER_HOOK_PROGRAM_ID
+        extensions::transfer_hook::program_id = TRANSFER_HOOK_PROGRAM_ID,
+        extensions::permanent_delegate::delegate = vault_pda
     )]
     pub mint: InterfaceAccount<'info, Mint>,
 
