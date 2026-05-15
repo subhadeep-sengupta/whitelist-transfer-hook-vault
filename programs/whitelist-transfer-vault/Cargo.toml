@@ -21,7 +21,7 @@ custom-panic = []
 
 
 [dependencies]
-anchor-lang = { version = "1.0.2", features = ["init-if-needed"] }
+anchor-lang = { "version" = "1.0.2", features = ["init-if-needed"] }
 anchor-spl = "1.0.2"
 
 # Library for easy management of 8-byte discriminators
@@ -39,6 +39,9 @@ solana-signer = "3.0.0"
 solana-keypair = "3.0.1"
 spl-token-2022-interface = "2"
 spl-associated-token-account-interface = "2"
+whitelist-transfer-hook = { path = "../whitelist-transfer-hook", features = [
+  "no-entrypoint",
+] }
 
 
 [lints.rust]

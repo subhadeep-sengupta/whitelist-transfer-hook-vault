@@ -1,6 +1,6 @@
 use anchor_lang::prelude::*;
 
-use crate::{error::VaultError, WhiteListConfig, WhitelistEntry};
+use crate::{VaultConfig, WhitelistEntry, VAULT_CONFIG_SEED, WHITELIST_SEED};
 
 #[derive(Accounts)]
 #[instruction(user: Pubkey)]
@@ -9,20 +9,18 @@ pub struct AddToWhitelist<'info> {
     pub admin: Signer<'info>,
 
     #[account(
-        init,
+        seeds = [VAULT_CONFIG_SEED],
+        bump = vault_pda.bump,
+    )]
+    pub vault_pda: Account<'info, VaultConfig>,
+    #[account(
+        init_if_needed,
         payer = admin,
-        seeds = [b"whitelist_entry", user.as_ref()],
         space = 8 + WhitelistEntry::INIT_SPACE,
-        bump
+        seeds = [WHITELIST_SEED, user.as_ref()],
+        bump,
     )]
     pub whitelist_entry: Account<'info, WhitelistEntry>,
-
-    #[account(
-        seeds = [b"whitelist_config", admin.key().as_ref()],
-        bump = whitelist_config.bump,
-        constraint = whitelist_config.wallet == admin.key() @ VaultError::Unauthorized
-    )]
-    pub whitelist_config: Account<'info, WhiteListConfig>,
 
     pub system_program: Program<'info, System>,
 }
@@ -32,6 +30,7 @@ impl<'info> AddToWhitelist<'info> {
         self.whitelist_entry.set_inner(WhitelistEntry {
             wallet: user,
             bump: bumps.whitelist_entry,
+            balance: self.whitelist_entry.balance,
         });
 
         Ok(())

@@ -1,443 +1,431 @@
-#![cfg(test)]
-
-use {
-    anchor_lang::{
-        solana_program::{
-            self,
-            instruction::{AccountMeta, Instruction},
-            pubkey::Pubkey,
+use anchor_lang::{
+    solana_program::{instruction::Instruction, pubkey::Pubkey},
+    AccountDeserialize, InstructionData, ToAccountMetas,
+};
+use anchor_spl::{
+    associated_token::get_associated_token_address_with_program_id,
+    token_interface::spl_token_2022::{
+        extension::{
+            metadata_pointer::MetadataPointer, transfer_hook::TransferHook,
+            BaseStateWithExtensions, StateWithExtensions,
         },
-        InstructionData, ToAccountMetas,
+        state::{Account as SplTokenAccount, Mint as SplMint},
     },
-    litesvm::LiteSVM,
-    solana_keypair::Keypair,
-    solana_message::{Message, VersionedMessage},
-    solana_signer::Signer,
-    solana_transaction::versioned::VersionedTransaction,
-    spl_associated_token_account_interface::{
-        address::get_associated_token_address_with_program_id,
-        instruction::create_associated_token_account,
-    },
-    spl_token_2022_interface::{instruction::transfer_checked, ID as TOKEN_2022_ID},
-    whitelist_transfer_vault::ID as PROGRAM_ID,
+};
+use litesvm::LiteSVM;
+use solana_keypair::Keypair;
+use solana_message::{Message, VersionedMessage};
+use solana_signer::Signer;
+use solana_transaction::versioned::VersionedTransaction;
+use spl_tlv_account_resolution::solana_instruction;
+use whitelist_transfer_hook::{accounts as hook_accounts, instruction as hook_instruction};
+use whitelist_transfer_vault::{
+    accounts, instruction, state::WhitelistEntry, MINT_SEED, VAULT_CONFIG_SEED, WHITELIST_SEED,
 };
 
-// ── helper: sign and send ─────────────────────────────────────────────────────
+const TOKEN_2022_ID: Pubkey = anchor_spl::token_interface::spl_token_2022::ID;
+const ASSOCIATED_TOKEN_ID: Pubkey = anchor_spl::associated_token::ID;
+const SYSTEM_ID: Pubkey = anchor_lang::system_program::ID;
 
-fn send(
+fn make_svm() -> (LiteSVM, Pubkey, Pubkey) {
+    let program_id = whitelist_transfer_vault::id();
+    let hook_program_id = whitelist_transfer_hook::id();
+    let mut svm = LiteSVM::new().with_default_programs();
+    let bytes = include_bytes!("../../../target/deploy/whitelist_transfer_vault.so");
+    svm.add_program(program_id, bytes).unwrap();
+    let hook_bytes = include_bytes!("../../../target/deploy/whitelist_transfer_hook.so");
+    svm.add_program(hook_program_id, hook_bytes).unwrap();
+    (svm, program_id, hook_program_id)
+}
+
+fn airdrop(svm: &mut LiteSVM, keys: &[&Pubkey]) {
+    for k in keys {
+        svm.airdrop(k, 10_000_000_000).unwrap();
+    }
+}
+
+fn vault_pda(program_id: &Pubkey) -> Pubkey {
+    Pubkey::find_program_address(&[VAULT_CONFIG_SEED], program_id).0
+}
+
+fn mint_pda(program_id: &Pubkey) -> Pubkey {
+    Pubkey::find_program_address(&[MINT_SEED], program_id).0
+}
+
+fn extra_meta_pda(mint: &Pubkey, hook_program_id: &Pubkey) -> Pubkey {
+    Pubkey::find_program_address(&[b"extra-account-metas", mint.as_ref()], hook_program_id).0
+}
+
+fn ata(owner: &Pubkey, mint: &Pubkey) -> Pubkey {
+    get_associated_token_address_with_program_id(owner, mint, &TOKEN_2022_ID)
+}
+
+fn whitelist_pda(user: &Pubkey, program_id: &Pubkey) -> Pubkey {
+    Pubkey::find_program_address(&[WHITELIST_SEED, user.as_ref()], program_id).0
+}
+
+fn send_tx(
     svm: &mut LiteSVM,
-    ixs: &[Instruction],
     payer: &Keypair,
+    instructions: &[Instruction],
     signers: &[&Keypair],
-) -> litesvm::types::TransactionResult {
-    svm.expire_blockhash();
+) -> bool {
     let blockhash = svm.latest_blockhash();
-    let msg = Message::new_with_blockhash(ixs, Some(&payer.pubkey()), &blockhash);
-    let tx = VersionedTransaction::try_new(VersionedMessage::Legacy(msg), signers).unwrap();
-    svm.send_transaction(tx)
+    let mut all_signers = vec![payer];
+    for s in signers {
+        if s.pubkey() != payer.pubkey() {
+            all_signers.push(s);
+        }
+    }
+    let msg = Message::new_with_blockhash(instructions, Some(&payer.pubkey()), &blockhash);
+    let tx = VersionedTransaction::try_new(VersionedMessage::Legacy(msg), &all_signers).unwrap();
+    let result = svm.send_transaction(tx);
+    if let Err(e) = &result {
+        eprintln!("transaction failed: {e:?}");
+    }
+    result.is_ok()
 }
 
-// ── PDA helpers ───────────────────────────────────────────────────────────────
+fn ix_initialize(
+    program_id: Pubkey,
+    hook_program_id: Pubkey,
+    admin: Pubkey,
+) -> (Instruction, Instruction) {
+    let vault = vault_pda(&program_id);
+    let mint = mint_pda(&program_id);
+    let vault_ata = ata(&vault, &mint);
+    let extra = extra_meta_pda(&mint, &hook_program_id);
 
-fn whitelist_config_pda(admin: &Pubkey) -> Pubkey {
-    Pubkey::find_program_address(&[b"whitelist_config", admin.as_ref()], &PROGRAM_ID).0
+    let ix = Instruction::new_with_bytes(
+        program_id,
+        &instruction::Initialize {}.data(),
+        accounts::Initialize {
+            admin,
+            vault_pda: vault,
+            mint,
+            vault_token_account: vault_ata,
+            vault_whitelist_entry: whitelist_pda(&vault, &program_id),
+            associated_token_program: ASSOCIATED_TOKEN_ID,
+            token_program: TOKEN_2022_ID,
+            system_program: SYSTEM_ID,
+        }
+        .to_account_metas(None),
+    );
+
+    let hook_ix = Instruction::new_with_bytes(
+        hook_program_id,
+        &hook_instruction::InitializeExtraAccountMetas {}.data(),
+        hook_accounts::InitializeExtraAccountMetaList {
+            payer: admin,
+            mint,
+            extra_account_meta_list: extra,
+            system_program: SYSTEM_ID,
+        }
+        .to_account_metas(None),
+    );
+
+    (ix, hook_ix)
 }
 
-fn whitelist_entry_pda(user: &Pubkey) -> Pubkey {
-    Pubkey::find_program_address(&[b"whitelist_entry", user.as_ref()], &PROGRAM_ID).0
-}
-
-fn extra_meta_pda(mint: &Pubkey) -> Pubkey {
-    Pubkey::find_program_address(
-        &[b"extra-account-metas", mint.as_ref()], // ✅ hyphen
-        &PROGRAM_ID,
+fn ix_add_to_whitelist(program_id: Pubkey, admin: Pubkey, user: Pubkey) -> Instruction {
+    Instruction::new_with_bytes(
+        program_id,
+        &instruction::AddToWhitelist { user }.data(),
+        accounts::AddToWhitelist {
+            admin,
+            vault_pda: vault_pda(&program_id),
+            whitelist_entry: whitelist_pda(&user, &program_id),
+            system_program: SYSTEM_ID,
+        }
+        .to_account_metas(None),
     )
-    .0
 }
 
-// ── step helpers ──────────────────────────────────────────────────────────────
-
-fn setup() -> (LiteSVM, Keypair) {
-    let mut svm = LiteSVM::new();
-    let payer = Keypair::new();
-    svm.add_program(
-        PROGRAM_ID,
-        include_bytes!("../../../target/deploy/whitelist_transfer_vault.so"),
-    );
-    svm.airdrop(&payer.pubkey(), 10_000_000_000).unwrap();
-    (svm, payer)
-}
-
-fn step_initialize_whitelist_config(svm: &mut LiteSVM, admin: &Keypair) -> Pubkey {
-    let whitelist_config = whitelist_config_pda(&admin.pubkey());
-
-    let ix = Instruction::new_with_bytes(
-        PROGRAM_ID,
-        &whitelist_transfer_vault::instruction::InitializeWhitelistConfig {}.data(),
-        whitelist_transfer_vault::accounts::InitializeWhitelistConfig {
-            admin: admin.pubkey(),
-            whitelist_config,
-            system_program: solana_program::system_program::id(),
+fn ix_remove_from_whitelist(program_id: Pubkey, admin: Pubkey, user: Pubkey) -> Instruction {
+    Instruction::new_with_bytes(
+        program_id,
+        &instruction::RemoveFromWhitelist { user }.data(),
+        accounts::RemoveFromWhitelist {
+            admin,
+            vault_pda: vault_pda(&program_id),
+            whitelist_entry: whitelist_pda(&user, &program_id),
         }
         .to_account_metas(None),
-    );
-
-    send(svm, &[ix], admin, &[admin]).expect("initialize_whitelist_config failed");
-
-    whitelist_config
+    )
 }
 
-fn step_initialize_mint(
-    svm: &mut LiteSVM,
-    admin: &Keypair,
-    mint: &Keypair,
-    whitelist_config: Pubkey,
-) {
-    let ix = Instruction::new_with_bytes(
-        PROGRAM_ID,
-        &whitelist_transfer_vault::instruction::InitializeMint {}.data(),
-        whitelist_transfer_vault::accounts::InitializeMint {
-            admin: admin.pubkey(),
-            mint: mint.pubkey(),
-            whitelist_config,
-            system_program: solana_program::system_program::id(),
+fn ix_mint_to_user(program_id: Pubkey, admin: Pubkey, user: Pubkey, amount: u64) -> Instruction {
+    let mint = mint_pda(&program_id);
+    Instruction::new_with_bytes(
+        program_id,
+        &instruction::MintToken { amount }.data(),
+        accounts::MintToken {
+            admin,
+            user,
+            vault_pda: vault_pda(&program_id),
+            mint,
+            user_token_account: ata(&user, &mint),
+            associated_token_program: ASSOCIATED_TOKEN_ID,
             token_program: TOKEN_2022_ID,
+            system_program: SYSTEM_ID,
         }
         .to_account_metas(None),
-    );
-
-    send(svm, &[ix], admin, &[admin, mint]).expect("initialize_mint failed");
+    )
 }
 
-fn step_initialize_extra_account_meta_list(
-    svm: &mut LiteSVM,
-    admin: &Keypair,
-    mint: &Pubkey,
-    whitelist_config: Pubkey,
-) -> Pubkey {
-    let extra_meta = extra_meta_pda(mint);
-
-    let ix = Instruction::new_with_bytes(
-        PROGRAM_ID,
-        &whitelist_transfer_vault::instruction::InitializeTransferHook {}.data(),
-        whitelist_transfer_vault::accounts::InitializeExtraAccountMetaList {
-            admin: admin.pubkey(),
-            mint: *mint,
-            whitelist_config,
-            extra_meta_accounts: extra_meta,
-            system_program: solana_program::system_program::id(),
-        }
-        .to_account_metas(None),
-    );
-
-    send(svm, &[ix], admin, &[admin]).expect("initialize_extra_account_meta_list failed");
-
-    extra_meta
-}
-
-fn step_add_to_whitelist(
-    svm: &mut LiteSVM,
-    admin: &Keypair,
-    user: &Pubkey,
-    whitelist_config: Pubkey,
-) -> Pubkey {
-    let whitelist_entry = whitelist_entry_pda(user);
-
-    let ix = Instruction::new_with_bytes(
-        PROGRAM_ID,
-        &whitelist_transfer_vault::instruction::AddToWhitelist { user: *user }.data(),
-        whitelist_transfer_vault::accounts::AddToWhitelist {
-            admin: admin.pubkey(),
-            whitelist_entry,
-            whitelist_config,
-            system_program: solana_program::system_program::id(),
-        }
-        .to_account_metas(None),
-    );
-
-    send(svm, &[ix], admin, &[admin]).expect("add_to_whitelist failed");
-
-    whitelist_entry
-}
-
-fn step_remove_from_whitelist(
-    svm: &mut LiteSVM,
-    admin: &Keypair,
-    user: &Pubkey,
-    whitelist_config: Pubkey,
-) {
-    let whitelist_entry = whitelist_entry_pda(user);
-
-    let ix = Instruction::new_with_bytes(
-        PROGRAM_ID,
-        &whitelist_transfer_vault::instruction::RemoveFromWhitelist { user: *user }.data(),
-        whitelist_transfer_vault::accounts::RemoveFromWhitelist {
-            admin: admin.pubkey(),
-            whitelist_entry,
-            whitelist_config,
-            system_program: solana_program::system_program::id(),
-        }
-        .to_account_metas(None),
-    );
-
-    send(svm, &[ix], admin, &[admin]).expect("remove_from_whitelist failed");
-}
-
-fn step_mint_tokens(
-    svm: &mut LiteSVM,
-    admin: &Keypair,
-    mint: &Pubkey,
-    recipient: &Pubkey,
-    whitelist_config: Pubkey,
+fn ix_deposit(
+    program_id: Pubkey,
+    hook_program_id: Pubkey,
+    user: Pubkey,
     amount: u64,
-) {
-    let whitelist_entry = whitelist_entry_pda(recipient);
-    let recipient_ata =
-        get_associated_token_address_with_program_id(recipient, mint, &TOKEN_2022_ID);
-
-    let ix = Instruction::new_with_bytes(
-        PROGRAM_ID,
-        &whitelist_transfer_vault::instruction::MintToken { amount }.data(),
-        whitelist_transfer_vault::accounts::MintToken {
-            admin: admin.pubkey(),
-            whitelist_config,
-            mint: *mint,
-            recipient: *recipient,
-            whitelist_entry,
-            recipient_ata,
-            token_program: TOKEN_2022_ID,
-            associated_token_program: spl_associated_token_account_interface::program::ID,
-            system_program: solana_program::system_program::id(),
-        }
-        .to_account_metas(None),
-    );
-
-    send(svm, &[ix], admin, &[admin]).expect("mint_tokens failed");
-}
-
-/// Builds transfer_checked and appends extra accounts for the hook
-fn build_transfer_ix(
-    source: &Pubkey,
-    mint: &Pubkey,
-    destination: &Pubkey,
-    authority: &Pubkey,
-    extra_meta_pda: &Pubkey,
-    whitelist_config: &Pubkey,
-    whitelist_entry: &Pubkey,
-    amount: u64,
-    decimals: u8,
 ) -> Instruction {
-    let mut ix = transfer_checked(
+    let vault = vault_pda(&program_id);
+    let mint = mint_pda(&program_id);
+    let extra = extra_meta_pda(&mint, &hook_program_id);
+    Instruction::new_with_bytes(
+        program_id,
+        &instruction::Deposit { amount }.data(),
+        accounts::Deposit {
+            user,
+            vault_pda: vault,
+            user_token_account: ata(&user, &mint),
+            vault_token_account: ata(&vault, &mint),
+            mint,
+            user_whitelist_entry: whitelist_pda(&user, &program_id),
+            vault_whitelist_entry: whitelist_pda(&vault, &program_id),
+            extra_account_meta_list: extra,
+            vault_program: program_id,
+            hook_program: hook_program_id,
+            token_program: TOKEN_2022_ID,
+        }
+        .to_account_metas(None),
+    )
+}
+
+fn ix_withdraw(
+    program_id: Pubkey,
+    hook_program_id: Pubkey,
+    user: Pubkey,
+    amount: u64,
+) -> Instruction {
+    let vault = vault_pda(&program_id);
+    let mint = mint_pda(&program_id);
+    let extra = extra_meta_pda(&mint, &hook_program_id);
+    Instruction::new_with_bytes(
+        program_id,
+        &instruction::Withdraw { amount }.data(),
+        accounts::Withdraw {
+            user,
+            vault_pda: vault,
+            vault_token_account: ata(&vault, &mint),
+            user_token_account: ata(&user, &mint),
+            mint,
+            user_whitelist_entry: whitelist_pda(&user, &program_id),
+            vault_whitelist_entry: whitelist_pda(&vault, &program_id),
+            extra_account_meta_list: extra,
+            vault_program: program_id,
+            hook_program: hook_program_id,
+            token_program: TOKEN_2022_ID,
+        }
+        .to_account_metas(None),
+    )
+}
+
+fn ix_raw_transfer(
+    program_id: Pubkey,
+    hook_program_id: Pubkey,
+    owner: Pubkey,
+    destination_owner: Pubkey,
+    amount: u64,
+) -> Instruction {
+    let mint = mint_pda(&program_id);
+    let extra = extra_meta_pda(&mint, &hook_program_id);
+    let source = ata(&owner, &mint);
+    let destination = ata(&destination_owner, &mint);
+
+    let mut ix = anchor_spl::token_interface::spl_token_2022::instruction::transfer_checked(
         &TOKEN_2022_ID,
-        source,
-        mint,
-        destination,
-        authority,
+        &source,
+        &mint,
+        &destination,
+        &owner,
         &[],
         amount,
-        decimals,
+        6,
     )
     .unwrap();
 
     ix.accounts
-        .push(AccountMeta::new_readonly(*extra_meta_pda, false));
+        .push(solana_instruction::AccountMeta::new_readonly(
+            program_id, false,
+        ));
     ix.accounts
-        .push(AccountMeta::new_readonly(PROGRAM_ID, false));
+        .push(solana_instruction::AccountMeta::new_readonly(
+            whitelist_pda(&owner, &program_id),
+            false,
+        ));
     ix.accounts
-        .push(AccountMeta::new_readonly(*whitelist_config, false));
+        .push(solana_instruction::AccountMeta::new_readonly(
+            whitelist_pda(&destination_owner, &program_id),
+            false,
+        ));
     ix.accounts
-        .push(AccountMeta::new_readonly(*whitelist_entry, false));
-
+        .push(solana_instruction::AccountMeta::new_readonly(extra, false));
+    ix.accounts
+        .push(solana_instruction::AccountMeta::new_readonly(
+            hook_program_id,
+            false,
+        ));
     ix
 }
-// ── tests ─────────────────────────────────────────────────────────────────────
+
+fn get_token_amount(svm: &LiteSVM, account: Pubkey) -> u64 {
+    let acc = svm.get_account(&account).unwrap();
+    StateWithExtensions::<SplTokenAccount>::unpack(&acc.data)
+        .unwrap()
+        .base
+        .amount
+}
+
+fn get_whitelist_balance(svm: &LiteSVM, user: Pubkey, program_id: &Pubkey) -> u64 {
+    let pda = whitelist_pda(&user, program_id);
+    let acc = svm.get_account(&pda).unwrap();
+    WhitelistEntry::try_deserialize(&mut acc.data.as_slice())
+        .unwrap()
+        .balance
+}
+
+// ─── tests ────────────────────────────────────────────────────────────────────
 
 #[test]
-fn test_full_flow() {
-    let (mut svm, admin) = setup();
-    let recipient = Keypair::new();
-    svm.airdrop(&recipient.pubkey(), 1_000_000_000).unwrap();
+fn initialize_creates_vault_mint_and_extensions() {
+    let (mut svm, program_id, hook_program_id) = make_svm();
+    let admin = Keypair::new();
+    airdrop(&mut svm, &[&admin.pubkey()]);
 
-    let mint = Keypair::new();
-    const DECIMALS: u8 = 6;
-    const MINT_AMOUNT: u64 = 1_000 * 10u64.pow(6);
-    const TRANSFER_AMOUNT: u64 = 10 * 10u64.pow(6);
+    let (ix, hook_ix) = ix_initialize(program_id, hook_program_id, admin.pubkey());
+    assert!(send_tx(&mut svm, &admin, &[ix, hook_ix], &[]));
 
-    // 1. initialize whitelist config
-    let whitelist_config = step_initialize_whitelist_config(&mut svm, &admin);
-    println!("✅ whitelist_config: {}", whitelist_config);
+    let vault = vault_pda(&program_id);
+    let mint = mint_pda(&program_id);
+    let vault_ata = ata(&vault, &mint);
+    let extra = extra_meta_pda(&mint, &hook_program_id);
 
-    // 2. initialize mint with transfer hook extension
-    step_initialize_mint(&mut svm, &admin, &mint, whitelist_config);
-    println!("✅ mint: {}", mint.pubkey());
+    assert!(svm.get_account(&vault).is_some());
+    assert!(svm.get_account(&vault_ata).is_some());
+    assert!(svm.get_account(&extra).is_some());
 
-    // 3. initialize extra account meta list
-    let extra_meta =
-        step_initialize_extra_account_meta_list(&mut svm, &admin, &mint.pubkey(), whitelist_config);
-    println!("✅ extra_meta_pda: {}", extra_meta);
+    let mint_account = svm.get_account(&mint).unwrap();
+    let mint_state = StateWithExtensions::<SplMint>::unpack(&mint_account.data).unwrap();
+    assert!(mint_state.get_extension::<TransferHook>().is_ok());
+}
 
-    // 4. whitelist admin and recipient
-    let admin_entry = step_add_to_whitelist(&mut svm, &admin, &admin.pubkey(), whitelist_config);
-    step_add_to_whitelist(&mut svm, &admin, &recipient.pubkey(), whitelist_config);
-    println!("✅ admin + recipient whitelisted");
+#[test]
+fn whitelisted_users_can_deposit_withdraw_and_transfer() {
+    println!(
+        "whitelist_transfer_hook::id() = {}",
+        whitelist_transfer_hook::id()
+    );
+    println!(
+        "hook_program_id used in test = {}",
+        whitelist_transfer_hook::ID
+    );
+    println!(
+        "expected TRANSFER_HOOK_PROGRAM_ID = {}",
+        whitelist_transfer_vault::TRANSFER_HOOK_PROGRAM_ID
+    );
+    let (mut svm, program_id, hook_program_id) = make_svm();
+    let admin = Keypair::new();
+    let alice = Keypair::new();
+    let bob = Keypair::new();
+    airdrop(&mut svm, &[&admin.pubkey(), &alice.pubkey(), &bob.pubkey()]);
 
-    // 5. mint tokens to admin
-    step_mint_tokens(
+    let (ix, hook_ix) = ix_initialize(program_id, hook_program_id, admin.pubkey());
+    assert!(send_tx(&mut svm, &admin, &[ix, hook_ix], &[]));
+
+    assert!(send_tx(
         &mut svm,
         &admin,
-        &mint.pubkey(),
-        &admin.pubkey(),
-        whitelist_config,
-        MINT_AMOUNT,
-    );
-    println!("✅ minted {} tokens to admin", MINT_AMOUNT);
+        &[ix_add_to_whitelist(
+            program_id,
+            admin.pubkey(),
+            alice.pubkey()
+        )],
+        &[]
+    ));
+    assert!(send_tx(
+        &mut svm,
+        &admin,
+        &[ix_add_to_whitelist(
+            program_id,
+            admin.pubkey(),
+            bob.pubkey()
+        )],
+        &[]
+    ));
+    assert!(send_tx(
+        &mut svm,
+        &admin,
+        &[ix_mint_to_user(
+            program_id,
+            admin.pubkey(),
+            alice.pubkey(),
+            1_000
+        )],
+        &[]
+    ));
+    assert!(send_tx(
+        &mut svm,
+        &admin,
+        &[ix_mint_to_user(program_id, admin.pubkey(), bob.pubkey(), 0)],
+        &[]
+    ));
 
-    let admin_ata = get_associated_token_address_with_program_id(
-        &admin.pubkey(),
-        &mint.pubkey(),
-        &TOKEN_2022_ID,
-    );
-    let recipient_ata = get_associated_token_address_with_program_id(
-        &recipient.pubkey(),
-        &mint.pubkey(),
-        &TOKEN_2022_ID,
-    );
+    let vault = vault_pda(&program_id);
+    let mint = mint_pda(&program_id);
+    let vault_ata = ata(&vault, &mint);
+    let bob_ata = ata(&bob.pubkey(), &mint);
 
-    // create recipient ATA
-    let create_dest_ata = create_associated_token_account(
-        &admin.pubkey(),
-        &recipient.pubkey(),
-        &mint.pubkey(),
-        &TOKEN_2022_ID,
-    );
-    send(&mut svm, &[create_dest_ata], &admin, &[&admin]).expect("create recipient ATA failed");
-
-    // 6. transfer succeeds — admin is whitelisted
-    let transfer_ok = build_transfer_ix(
-        &admin_ata,
-        &mint.pubkey(),
-        &recipient_ata,
-        &admin.pubkey(),
-        &extra_meta,
-        &whitelist_config,
-        &admin_entry,
-        TRANSFER_AMOUNT,
-        DECIMALS,
-    );
-    send(&mut svm, &[transfer_ok], &admin, &[&admin])
-        .expect("transfer should succeed when admin is whitelisted");
-    println!("transfer succeeded (admin whitelisted)");
-
-    // 7. remove admin from whitelist
-    step_remove_from_whitelist(&mut svm, &admin, &admin.pubkey(), whitelist_config);
-    println!("admin removed from whitelist");
-
-    // 8. transfer FAILS — admin no longer whitelisted
-    let transfer_fail = build_transfer_ix(
-        &admin_ata,
-        &mint.pubkey(),
-        &recipient_ata,
-        &admin.pubkey(),
-        &extra_meta,
-        &whitelist_config,
-        &admin_entry,
-        TRANSFER_AMOUNT,
-        DECIMALS,
-    );
-    assert!(
-        send(&mut svm, &[transfer_fail], &admin, &[&admin]).is_err(),
-        "transfer should fail when admin is not whitelisted"
-    );
-    println!("transfer correctly rejected (admin not whitelisted)");
-
-    // 9. re-add admin, transfer succeeds again
-    step_add_to_whitelist(&mut svm, &admin, &admin.pubkey(), whitelist_config);
-    let transfer_ok2 = build_transfer_ix(
-        &admin_ata,
-        &mint.pubkey(),
-        &recipient_ata,
-        &admin.pubkey(),
-        &extra_meta,
-        &whitelist_config,
-        &admin_entry,
-        TRANSFER_AMOUNT,
-        DECIMALS,
-    );
-    send(&mut svm, &[transfer_ok2], &admin, &[&admin])
-        .expect("transfer should succeed after re-whitelisting");
-    println!("✅ transfer succeeded after re-whitelisting admin");
-}
-
-#[test]
-fn test_unauthorized_cannot_whitelist() {
-    let (mut svm, admin) = setup();
-    let fake_admin = Keypair::new();
-    svm.airdrop(&fake_admin.pubkey(), 1_000_000_000).unwrap();
-
-    let whitelist_config = step_initialize_whitelist_config(&mut svm, &admin);
-
-    let user = Keypair::new();
-    let whitelist_entry = whitelist_entry_pda(&user.pubkey());
-
-    let ix = Instruction::new_with_bytes(
-        PROGRAM_ID,
-        &whitelist_transfer_vault::instruction::AddToWhitelist {
-            user: user.pubkey(),
-        }
-        .data(),
-        whitelist_transfer_vault::accounts::AddToWhitelist {
-            admin: fake_admin.pubkey(),
-            whitelist_entry,
-            whitelist_config,
-            system_program: solana_program::system_program::id(),
-        }
-        .to_account_metas(None),
+    assert!(send_tx(
+        &mut svm,
+        &alice,
+        &[ix_deposit(program_id, hook_program_id, alice.pubkey(), 400)],
+        &[]
+    ));
+    assert_eq!(get_token_amount(&svm, vault_ata), 400);
+    assert_eq!(
+        get_whitelist_balance(&svm, alice.pubkey(), &program_id),
+        400
     );
 
-    assert!(
-        send(&mut svm, &[ix], &fake_admin, &[&fake_admin]).is_err(),
-        "unauthorized admin should not be able to whitelist"
-    );
-    println!("unauthorized whitelist attempt rejected");
-}
-
-#[test]
-fn test_cannot_mint_to_non_whitelisted_user() {
-    let (mut svm, admin) = setup();
-    let non_whitelisted = Keypair::new();
-
-    let whitelist_config = step_initialize_whitelist_config(&mut svm, &admin);
-    let mint = Keypair::new();
-    step_initialize_mint(&mut svm, &admin, &mint, whitelist_config);
-
-    // whitelist_entry PDA doesn't exist → AccountNotInitialized
-    let whitelist_entry = whitelist_entry_pda(&non_whitelisted.pubkey());
-    let recipient_ata = get_associated_token_address_with_program_id(
-        &non_whitelisted.pubkey(),
-        &mint.pubkey(),
-        &TOKEN_2022_ID,
+    assert!(send_tx(
+        &mut svm,
+        &alice,
+        &[ix_withdraw(
+            program_id,
+            hook_program_id,
+            alice.pubkey(),
+            150
+        )],
+        &[]
+    ));
+    assert_eq!(get_token_amount(&svm, vault_ata), 250);
+    assert_eq!(
+        get_whitelist_balance(&svm, alice.pubkey(), &program_id),
+        250
     );
 
-    let ix = Instruction::new_with_bytes(
-        PROGRAM_ID,
-        &whitelist_transfer_vault::instruction::MintToken { amount: 1_000_000 }.data(),
-        whitelist_transfer_vault::accounts::MintToken {
-            admin: admin.pubkey(),
-            whitelist_config,
-            mint: mint.pubkey(),
-            recipient: non_whitelisted.pubkey(),
-            whitelist_entry,
-            recipient_ata,
-            token_program: TOKEN_2022_ID,
-            associated_token_program: spl_associated_token_account_interface::program::ID,
-            system_program: solana_program::system_program::id(),
-        }
-        .to_account_metas(None),
-    );
-
-    assert!(
-        send(&mut svm, &[ix], &admin, &[&admin]).is_err(),
-        "should not mint to non-whitelisted user"
-    );
-    println!(" mint to non-whitelisted user rejected");
+    assert!(send_tx(
+        &mut svm,
+        &alice,
+        &[ix_raw_transfer(
+            program_id,
+            hook_program_id,
+            alice.pubkey(),
+            bob.pubkey(),
+            100
+        )],
+        &[]
+    ));
+    assert_eq!(get_token_amount(&svm, bob_ata), 100);
 }

@@ -1,71 +1,59 @@
+use crate::{state::*, VAULT_CONFIG_SEED};
 use anchor_lang::prelude::*;
 use anchor_spl::{
     associated_token::AssociatedToken,
-    token_interface::{
-        mint_to, Mint, MintTo, TokenAccount, TokenInterface, ID as TOKEN_PROGRAM_ID,
-    },
+    token_2022::{mint_to, MintTo},
+    token_interface::{Mint, TokenAccount, TokenInterface},
 };
-
-use crate::{error::VaultError, WhiteListConfig, WhitelistEntry};
 
 #[derive(Accounts)]
 pub struct MintToken<'info> {
     #[account(mut)]
     pub admin: Signer<'info>,
-
+    /// CHECK: The recipient authority for the associated token account.
+    pub user: UncheckedAccount<'info>,
     #[account(
-        mut,
-        seeds = [b"whitelist_config", admin.key().as_ref()],
-        bump = whitelist_config.bump,
-        constraint = whitelist_config.wallet == admin.key() @ VaultError::Unauthorized
+        seeds = [VAULT_CONFIG_SEED],
+        bump = vault_pda.bump,
     )]
-    pub whitelist_config: Account<'info, WhiteListConfig>,
-
-    #[account(
-        mut,
-        address = whitelist_config.mint.ok_or(VaultError::MintNotInitialized)? @ VaultError::MintNotInitialized
-    )]
+    pub vault_pda: Account<'info, VaultConfig>,
+    #[account(mut)]
     pub mint: InterfaceAccount<'info, Mint>,
-
-    /// CHECK: the user receiving tokens, must be whitelisted
-    pub recipient: UncheckedAccount<'info>,
-
-    #[account(
-        seeds = [b"whitelist_entry", recipient.key().as_ref()],
-        bump = whitelist_entry.bump,
-        constraint = whitelist_entry.wallet == recipient.key() @ VaultError::NotWhitelisted
-    )]
-    pub whitelist_entry: Account<'info, WhitelistEntry>,
-
     #[account(
         init_if_needed,
         payer = admin,
         associated_token::mint = mint,
-        associated_token::authority = recipient,
-        associated_token::token_program = token_program,
+        associated_token::authority = user,
+        associated_token::token_program = token_program
     )]
-    pub recipient_ata: InterfaceAccount<'info, TokenAccount>,
-
-    pub token_program: Interface<'info, TokenInterface>,
+    pub user_token_account: InterfaceAccount<'info, TokenAccount>,
     pub associated_token_program: Program<'info, AssociatedToken>,
+    pub token_program: Interface<'info, TokenInterface>,
     pub system_program: Program<'info, System>,
 }
 
 impl<'info> MintToken<'info> {
     pub fn mint_token(&mut self, amount: u64) -> Result<()> {
+        let signer_seeds: &[&[&[u8]]] = &[&[VAULT_CONFIG_SEED, &[self.vault_pda.bump]]];
         mint_to(
-            CpiContext::new(
-                TOKEN_PROGRAM_ID,
+            CpiContext::new_with_signer(
+                self.token_program.key(),
                 MintTo {
                     mint: self.mint.to_account_info(),
-                    to: self.recipient_ata.to_account_info(),
-                    authority: self.admin.to_account_info(),
+                    to: self.user_token_account.to_account_info(),
+                    authority: self.vault_pda.to_account_info(),
                 },
+                signer_seeds,
             ),
             amount,
         )?;
 
-        msg!("Minted {} tokens to {}", amount, self.recipient.key());
+        msg!(
+            "Minted {} tokens to {} ATA {}",
+            self.user_token_account.amount,
+            self.user.key(),
+            self.user_token_account.key()
+        );
         Ok(())
     }
 }

@@ -1,6 +1,6 @@
 use anchor_lang::prelude::*;
 
-use crate::{error::VaultError, WhiteListConfig, WhitelistEntry};
+use crate::{VaultConfig, WhitelistEntry, VAULT_CONFIG_SEED, WHITELIST_SEED};
 
 #[derive(Accounts)]
 #[instruction(user: Pubkey)]
@@ -9,22 +9,18 @@ pub struct RemoveFromWhitelist<'info> {
     pub admin: Signer<'info>,
 
     #[account(
-        mut,
-        close = admin,
-        seeds = [b"whitelist_entry", user.as_ref()],
-        bump = whitelist_entry.bump
+        seeds = [VAULT_CONFIG_SEED],
+        bump = vault_pda.bump,
     )]
-    pub whitelist_entry: Account<'info, WhitelistEntry>,
-
+    pub vault_pda: Account<'info, VaultConfig>,
     #[account(
         mut,
-        seeds = [b"whitelist_config", admin.key().as_ref()],
-        bump = whitelist_config.bump,
-        constraint = whitelist_config.wallet == admin.key() @ VaultError::Unauthorized
+        close = admin,
+        seeds = [WHITELIST_SEED, user.as_ref()],
+        bump,
+        constraint = whitelist_entry.wallet == user
     )]
-    pub whitelist_config: Account<'info, WhiteListConfig>,
-
-    pub system_program: Program<'info, System>,
+    pub whitelist_entry: Account<'info, WhitelistEntry>,
 }
 
 impl<'info> RemoveFromWhitelist<'info> {

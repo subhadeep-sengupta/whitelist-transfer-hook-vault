@@ -4323,6 +4323,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "whitelist-transfer-hook"
+version = "0.1.0"
+dependencies = [
+ "anchor-lang",
+ "anchor-spl",
+ "spl-discriminator",
+ "spl-tlv-account-resolution",
+ "spl-transfer-hook-interface",
+]
+
+[[package]]
 name = "whitelist-transfer-vault"
 version = "0.1.0"
 dependencies = [
@@ -4338,6 +4349,7 @@ dependencies = [
  "spl-tlv-account-resolution",
  "spl-token-2022-interface",
  "spl-transfer-hook-interface",
+ "whitelist-transfer-hook",
 ]
 
 [[package]]
